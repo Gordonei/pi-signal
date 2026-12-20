@@ -18,6 +18,10 @@ import {
 	buildClearMessage,
 	buildHelpResponse,
 	buildModelResponse,
+	formatSessionRow,
+	buildSessionListResponse,
+	buildSessionSelectResponse,
+	buildSessionSelectFailedResponse,
 } from "../../extensions/commands";
 
 describe("formatTokens", () => {
@@ -616,5 +620,131 @@ describe("buildModelResponse", () => {
 
 		expect(result.type).toBe("multiple_matches");
 		expect(result.message).toContain("Multiple matches");
+	});
+});
+
+// ── Session routing responses ───────────────────────────────────────
+
+describe("formatSessionRow", () => {
+	it("renders id, name and pi session id", () => {
+		expect(
+			formatSessionRow({
+				signalId: "abc234",
+				name: "work",
+				piSessionId: "9f8e7d6c5b4a",
+			}),
+		).toBe("abc234: work (9f8e7d6c)");
+	});
+
+	it("renders unnamed sessions as (unnamed)", () => {
+		expect(formatSessionRow({ signalId: "abc234", piSessionId: "deadbeef" })).toBe(
+			"abc234: (unnamed) (deadbeef)",
+		);
+	});
+
+	it("trims names and omits missing pi ids", () => {
+		expect(formatSessionRow({ signalId: "abc234", name: "  spaced  " })).toBe(
+			"abc234: spaced",
+		);
+		expect(formatSessionRow({ signalId: "abc234", name: "   " })).toBe(
+			"abc234: (unnamed)",
+		);
+	});
+});
+
+describe("buildSessionListResponse", () => {
+	const sessions = [
+		{ signalId: "abc234", name: "work", piSessionId: "aaaa1111" },
+		{ signalId: "def567", name: "personal", piSessionId: "bbbb2222" },
+		{ signalId: "ghi890", piSessionId: "cccc3333" },
+	];
+
+	it("marks the selected session with *", () => {
+		const { message } = buildSessionListResponse({
+			sessions,
+			selectedId: "def567",
+		});
+		expect(message).toContain("* def567: personal (bbbb2222)");
+		expect(message).toContain("  abc234: work (aaaa1111)");
+	});
+
+	it("hoists the current session to the top without renumbering", () => {
+		const { message } = buildSessionListResponse({
+			sessions,
+			selectedId: "abc234",
+			currentId: "ghi890",
+		});
+		const lines = message.split("\n");
+		const rowIdx = lines.findIndex((l) => l.includes("ghi890:"));
+		const secondIdx = lines.findIndex((l) => l.includes("abc234:"));
+		expect(rowIdx).toBeLessThan(secondIdx);
+		// Stable ids are preserved, not replaced with row positions.
+		expect(message).toContain("* abc234: work (aaaa1111)");
+		expect(message).toContain("  ghi890: (unnamed) (cccc3333) ← current");
+	});
+
+	it("keeps original order when the current session is first", () => {
+		const { message } = buildSessionListResponse({
+			sessions,
+			selectedId: "abc234",
+			currentId: "abc234",
+		});
+		const ids = ["abc234", "def567", "ghi890"].map((id) => message.indexOf(id));
+		expect(ids[0]).toBeLessThan(ids[1]);
+		expect(ids[1]).toBeLessThan(ids[2]);
+	});
+
+	it("includes usage hint", () => {
+		expect(buildSessionListResponse({ sessions }).message).toContain(
+			"Usage: /session <number>",
+		);
+	});
+
+	it("handles the empty case", () => {
+		const { message } = buildSessionListResponse({ sessions: [] });
+		expect(message).toContain("No active sessions");
+	});
+});
+
+describe("buildSessionSelectResponse", () => {
+	it("confirms the new target", () => {
+		const { message } = buildSessionSelectResponse({
+			entry: { signalId: "abc234", name: "work", piSessionId: "aaaa1111" },
+			isSelf: false,
+		});
+		expect(message).toContain("Signal messages now go to: abc234: work (aaaa1111)");
+		expect(message).toContain("/status or /whoami");
+	});
+
+	it("notes when the user selected the current session", () => {
+		const { message } = buildSessionSelectResponse({
+			entry: { signalId: "abc234", name: "work" },
+			isSelf: true,
+		});
+		expect(message).toContain("This is the current session");
+	});
+});
+
+describe("buildSessionSelectFailedResponse", () => {
+	it("reports not-found and includes the listing", () => {
+		const { message } = buildSessionSelectFailedResponse({
+			query: "zzz999",
+			sessions: [{ signalId: "abc234", name: "work", piSessionId: "aaaa1111" }],
+			selectedId: "abc234",
+			currentId: "abc234",
+			reason: "not-found",
+		});
+		expect(message).toContain("No active session matches `zzz999`");
+		expect(message).toContain("📱 Signal sessions");
+		expect(message).toContain("abc234: work (aaaa1111)");
+	});
+
+	it("reports ambiguity", () => {
+		const { message } = buildSessionSelectFailedResponse({
+			query: "ab",
+			sessions: [{ signalId: "abc234" }],
+			reason: "ambiguous",
+		});
+		expect(message).toContain("matches more than one session");
 	});
 });

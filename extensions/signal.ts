@@ -10,6 +10,12 @@ import { createSignalRestClient } from "./rest-client.js";
 import { ATTACHMENTS_DIR } from "./attachments.js";
 import * as commands from "./commands.js";
 import {
+	SessionRegistry,
+	resolveSessionQuery,
+	HEARTBEAT_INTERVAL_MS,
+	HEARTBEAT_JITTER_MS,
+} from "./session-registry.js";
+import {
 	createDebug,
 	isLoggingEnabled,
 	isAllowedNumber,
@@ -93,6 +99,18 @@ export default function (pi: ExtensionAPI) {
 
 	// Resolved Signal UUID (ACI) for our own account
 	let resolvedAccountId: string | null = null;
+
+	// ── Session routing state ───────────────────────────────────────
+	// Shared on-disk registry: which pi sessions are alive and which one
+	// should receive Signal traffic (one global selection).
+	const registry = new SessionRegistry();
+	/** This process's Signal session id (assigned by the registry). */
+	let mySignalId: string | null = null;
+	let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+	/** Last selection observed by this session (for lazy "routed here" notice). */
+	let lastKnownSelectedId: string | null = null;
+	/** Set by /clear so the next session_start claims the global selection. */
+	let afterClearSelectNewSession = false;
 
 	// Pending reaction (Note-to-Self feedback cycle)
 	let pendingReaction: {
@@ -211,11 +229,242 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	// ── Session routing helpers ─────────────────────────────────────
+
+	/** True when this process is the session selected to receive traffic. */
+	function isRoutedToMe(): boolean {
+		// Without a registered id we cannot route; behave as before (single
+		// session case) rather than dropping messages.
+		if (!mySignalId) return true;
+		try {
+			const { entry } = registry.getSelectedSession();
+			noticeIfRoutedToMe(entry?.signalId ?? null);
+			return !!entry && entry.signalId === mySignalId;
+		} catch (err) {
+			if (isLoggingEnabled()) console.error("[signal] routing check failed:", err);
+			return false;
+		}
+	}
+
+	/** Record an outbound Signal send against this session. */
+	function noteOutboundSend(): void {
+		if (!mySignalId) return;
+		try {
+			registry.recordOutboundSend(mySignalId);
+		} catch (err) {
+			debug("[signal] recordOutboundSend failed:", err);
+		}
+	}
+
+	/**
+	 * Lazily notice that this session has become the selected one and tell the
+	 * user in the TUI (no IPC — detected on the next registry read).
+	 */
+	function noticeIfRoutedToMe(selectedId: string | null): void {
+		if (!mySignalId) return;
+		const changed =
+			selectedId === mySignalId && lastKnownSelectedId !== mySignalId;
+		lastKnownSelectedId = selectedId;
+		if (!changed) return;
+		const ctx = extCtx as { ui?: { notify: (m: string, l?: string) => void } } | null;
+		ctx?.ui?.notify?.("📱 Signal messages now routed here", "info");
+	}
+
+	/** Schedule the next heartbeat (30s ± 3s jitter). */
+	function scheduleHeartbeat(): void {
+		if (heartbeatTimer) clearTimeout(heartbeatTimer);
+		const delay =
+			HEARTBEAT_INTERVAL_MS +
+			(Math.random() * 2 - 1) * HEARTBEAT_JITTER_MS;
+		heartbeatTimer = setTimeout(() => {
+			if (mySignalId) {
+				try {
+					registry.heartbeat(mySignalId);
+				} catch (err) {
+					debug("[signal] heartbeat failed:", err);
+				}
+			}
+			scheduleHeartbeat();
+		}, Math.max(1000, Math.round(delay)));
+	}
+
+	function stopHeartbeat(): void {
+		if (heartbeatTimer) {
+			clearTimeout(heartbeatTimer);
+			heartbeatTimer = null;
+		}
+	}
+
+	function getPiSessionId(ctx: ExtensionContext | null): string {
+		let id: string | undefined;
+		try {
+			id = ctx?.sessionManager?.getSessionId?.();
+		} catch {}
+		return id || process.env.PI_SESSION_ID || "unknown";
+	}
+
+	/**
+	 * Register this session with the shared registry (idempotent per pi
+	 * session id) and start its heartbeat.
+	 */
+	function registerWithRegistry(
+		ctx: ExtensionContext | null,
+		opts: { select?: boolean } = {},
+	): void {
+		const piSessionId = getPiSessionId(ctx);
+		let name: string | undefined;
+		try {
+			name = ctx?.sessionManager?.getSessionName?.() ?? pi.getSessionName?.();
+		} catch {
+			name = undefined;
+		}
+
+		try {
+			const entry = registry.registerSession({
+				piSessionId,
+				name: name || undefined,
+			});
+			mySignalId = entry.signalId;
+			if (opts.select) {
+				registry.selectSession(entry.signalId);
+			}
+			lastKnownSelectedId = entry.signalId;
+			debug(`[signal] registered session ${entry.signalId} (pi ${piSessionId})`);
+			scheduleHeartbeat();
+		} catch (err) {
+			if (isLoggingEnabled()) console.error("[signal] session registration failed:", err);
+		}
+	}
+
+	function unregisterFromRegistry(): void {
+		stopHeartbeat();
+		if (!mySignalId) return;
+		try {
+			registry.unregisterSession(mySignalId);
+		} catch (err) {
+			debug("[signal] session unregistration failed:", err);
+		}
+		mySignalId = null;
+	}
+
+	/** Active sessions, always including this one. */
+	function activeSessions(): ReturnType<SessionRegistry["listActiveSessions"]> {
+		try {
+			return registry.listActiveSessions(mySignalId);
+		} catch (err) {
+			if (isLoggingEnabled()) console.error("[signal] listActiveSessions failed:", err);
+			return [];
+		}
+	}
+
+	/** Resolve the selected session id, if it is in the given active set. */
+	function currentSelectedId(active: Array<{ signalId: string }>): string | null {
+		try {
+			const selected = registry.getSelectedSession().entry?.signalId ?? null;
+			return selected && active.some((s) => s.signalId === selected)
+				? selected
+				: null;
+		} catch {
+			return null;
+		}
+	}
+
+	/**
+	 * Handle `/session [number]`.
+	 *
+	 * Every session receives these messages (the routing gate exempts them so
+	 * switching works from anywhere), but only ONE session may reply — otherwise
+	 * N sessions each send an acknowledgement. The decision is made *after* any
+	 * selection is applied, so the newly selected session answers.
+	 */
+	async function handleSessionCommand(
+		args: string[],
+		reply: (text: string) => void,
+	): Promise<void> {
+		const sessions = activeSessions();
+		const selectedBefore = currentSelectedId(sessions);
+
+		// No argument: list sessions.
+		if (args.length === 0 || !args[0].trim()) {
+			// Nobody selected (e.g. fresh registry): one responder is enough, and
+			// every session would otherwise be silent. Prefer this session.
+			if (selectedBefore && selectedBefore !== mySignalId) return;
+			reply(
+				commands.buildSessionListResponse({
+					sessions,
+					selectedId: selectedBefore,
+					currentId: mySignalId,
+				}).message,
+			);
+			return;
+		}
+
+		const query = args[0].trim();
+		const { entry, ambiguous } = resolveSessionQuery(query, sessions);
+
+		if (!entry) {
+			// Only the selected session reports a failed selection (with the
+			// current list). If nothing is selected, any session may answer.
+			if (selectedBefore && selectedBefore !== mySignalId) return;
+			reply(
+				commands.buildSessionSelectFailedResponse({
+					query,
+					sessions,
+					selectedId: selectedBefore,
+					currentId: mySignalId,
+					reason: ambiguous ? "ambiguous" : "not-found",
+				}).message,
+			);
+			return;
+		}
+
+		// Apply the selection (idempotent across processes, so every session may
+		// run it).
+		try {
+			registry.selectSession(entry.signalId);
+		} catch (err) {
+			if (isLoggingEnabled()) console.error("[signal] selectSession failed:", err);
+			if (selectedBefore && selectedBefore !== mySignalId) return;
+			reply("⚠️ Could not update the session selection. Check logs.");
+			return;
+		}
+
+		lastKnownSelectedId = entry.signalId;
+
+		// Exactly one acknowledgement: from the session that now owns routing.
+		if (entry.signalId !== mySignalId) return;
+		reply(
+			commands.buildSessionSelectResponse({
+				entry,
+				isSelf: entry.signalId === mySignalId,
+			}).message,
+		);
+	}
+
 	async function handleCommand(
 		parsed: { sender: string; number: string; body: string; timestamp: number },
 		cmd: string,
 		args: string[],
 	): Promise<void> {
+		// `/session` is answered directly from the shared registry (it does not
+		// depend on this process's ExtensionContext, and must work even when
+		// this session is not the selected one).
+		if (cmd === "session") {
+			const reply = (text: string) => {
+				currentSignalSender = {
+					number: parsed.number,
+					sender: parsed.sender,
+					timestamp: parsed.timestamp,
+				};
+				sendToSignal(parsed.number, text)
+					.catch(() => {})
+					.finally(() => {
+						currentSignalSender = null;
+					});
+			};
+			return handleSessionCommand(args, reply);
+		}
+
 		const ctx = extCtx;
 		if (!ctx) {
 			forwardToAgent(parsed);
@@ -606,6 +855,15 @@ export default function (pi: ExtensionAPI) {
 		attachments: string[];
 	}) {
 		debug(`[signal] injectMessage: number=${parsed.number}, account=${PI_SIGNAL_ACCOUNT}, paused=${paused}`);
+
+		// Every session receives the envelope; only the selected session acts on
+		// it. Exception: `/session` is always handled, so any session can be
+		// switched to or listed.
+		const isSessionCommand = /^\/session\b/i.test(parsed.body.trim());
+		if (!isSessionCommand && !isRoutedToMe()) {
+			debug(`[signal] not routed to session ${mySignalId} — ignoring message`);
+			return;
+		}
 		// Note-to-Self messages: only process from own account
 		if (parsed.number === PI_SIGNAL_ACCOUNT) {
 			const body = parsed.body.trim();
@@ -823,6 +1081,7 @@ export default function (pi: ExtensionAPI) {
 		const isSelf = _recipient === PI_SIGNAL_ACCOUNT;
 		const targetId = isSelf && resolvedAccountId ? resolvedAccountId : _recipient;
 		const ok = await sendMessage(targetId, text);
+		if (ok) noteOutboundSend();
 		return ok;
 	}
 
@@ -852,8 +1111,15 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	pi.on("session_start", async (_event: unknown, ctx: unknown) => {
+	pi.on("session_start", async (event: unknown, ctx: unknown) => {
 		extCtx = ctx as ExtensionContext | null;
+
+		const reason = (event as { reason?: string } | null)?.reason;
+		const isNewOrResume = reason === "new" || reason === "resume" || reason === "startup";
+		const claimSelection = afterClearSelectNewSession && isNewOrResume;
+		afterClearSelectNewSession = false;
+
+		registerWithRegistry(extCtx, { select: claimSelection });
 
 		resolvedAccountId = await resolveAccountId();
 
@@ -932,6 +1198,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		stopTypingIndicators();
+		unregisterFromRegistry();
 		cleanupWebSocket();
 		stopAttachmentCleanup();
 	});
@@ -1062,6 +1329,7 @@ export default function (pi: ExtensionAPI) {
 				if (cleaned === PI_SIGNAL_ACCOUNT) {
 					currentSignalSender = null;
 				}
+				noteOutboundSend();
 
 				const count = base64Attachments.length;
 				return {
@@ -1099,6 +1367,7 @@ export default function (pi: ExtensionAPI) {
 				if (cleaned === PI_SIGNAL_ACCOUNT) {
 					currentSignalSender = null;
 				}
+				noteOutboundSend();
 
 				return {
 					content: [{ type: "text", text: `Message sent to ${cleaned}.` }],
@@ -1278,6 +1547,10 @@ export default function (pi: ExtensionAPI) {
 			try {
 				if (typeof newSession === "function") {
 					// Mirrors TUI /new: abort, teardown, shutdown, create new session, start.
+					// The old registry entry is removed by session_shutdown and the new
+					// session registers on session_start; the pending-claim flag below
+					// makes that new session the selected one.
+					afterClearSelectNewSession = true;
 					const result = await newSession();
 					if (result?.cancelled) {
 						(extensionCtx.ui as any)?.notify?.(
@@ -1373,6 +1646,7 @@ export default function (pi: ExtensionAPI) {
 			const isSelf = cleaned === PI_SIGNAL_ACCOUNT;
 			const targetId = isSelf && resolvedAccountId ? resolvedAccountId : cleaned;
 			const ok = await sendMessage(targetId, message);
+			if (ok) noteOutboundSend();
 
 			extensionCtx.ui?.notify?.(
 				ok

@@ -263,8 +263,108 @@ export function buildHelpResponse(): CommandReply {
 			"/resend — resend the last reply\n" +
 			"/pause — stop processing incoming messages\n" +
 			"/resume — resume processing\n" +
+			"/session [number] — list or select the session receiving messages\n" +
 			"/help — show this help",
 	};
+}
+
+// ── Session routing (pure) ────────────────────────────────────────────
+
+/**
+ * Format a single session row: `<id>: <name> (<piSessionId>)`.
+ * Unnamed sessions render as `(unnamed)`.
+ */
+export function formatSessionRow(entry: {
+	signalId: string;
+	name?: string;
+	piSessionId?: string;
+}): string {
+	const name = entry.name?.trim() || "(unnamed)";
+	const piId = entry.piSessionId
+		? ` (${String(entry.piSessionId).slice(0, 8)})`
+		: "";
+	return `${entry.signalId}: ${name}${piId}`;
+}
+
+/**
+ * Build the `/session` listing.
+ *
+ * - The selected session is marked with `*`.
+ * - The current session is hoisted to the top but keeps its own stable
+ *   signal id (numbers never shift between listings).
+ */
+export function buildSessionListResponse(opts: {
+	sessions: Array<{ signalId: string; name?: string; piSessionId?: string }>;
+	selectedId?: string | null;
+	currentId?: string | null;
+}): CommandReply {
+	const { sessions, selectedId, currentId } = opts;
+
+	if (!sessions || sessions.length === 0) {
+		return {
+			message:
+				"📱 Signal sessions\n\nNo active sessions. Start pi and send /session again.",
+		};
+	}
+
+	// Hoist the current session; otherwise keep the given (stable) order.
+	const ordered = [...sessions];
+	if (currentId) {
+		const idx = ordered.findIndex((s) => s.signalId === currentId);
+		if (idx > 0) {
+			const [current] = ordered.splice(idx, 1);
+			ordered.unshift(current);
+		}
+	}
+
+	const rows = ordered.map((s) => {
+		const marker = s.signalId === selectedId ? "*" : " ";
+		const current =
+			currentId && s.signalId === currentId ? " ← current" : "";
+		return `${marker} ${formatSessionRow(s)}${current}`;
+	});
+
+	return {
+		message: ["📱 Signal sessions", "", ...rows, "", "Usage: /session <number>"].join("\n"),
+	};
+}
+
+/**
+ * Build the reply after a successful `/session <number>`.
+ */
+export function buildSessionSelectResponse(opts: {
+	entry: { signalId: string; name?: string; piSessionId?: string };
+	isSelf: boolean;
+}): CommandReply {
+	const row = formatSessionRow(opts.entry);
+	const suffix = opts.isSelf
+		? "\n\nThis is the current session — messages continue to arrive here."
+		: `\n\nSend /status or /whoami in that session for more detail.`;
+	return { message: `✅ Signal messages now go to: ${row}${suffix}` };
+}
+
+/**
+ * Build the reply when `/session <number>` could not be resolved.
+ * Includes the current listing, so the user can pick again.
+ */
+export function buildSessionSelectFailedResponse(opts: {
+	query: string;
+	sessions: Array<{ signalId: string; name?: string; piSessionId?: string }>;
+	selectedId?: string | null;
+	currentId?: string | null;
+	reason: "not-found" | "ambiguous";
+}): CommandReply {
+	const { query, reason } = opts;
+	const header =
+		reason === "ambiguous"
+			? `⚠️ \`${query}\` matches more than one session.`
+			: `⚠️ No active session matches \`${query}\`.`;
+	const list = buildSessionListResponse({
+		sessions: opts.sessions,
+		selectedId: opts.selectedId,
+		currentId: opts.currentId,
+	});
+	return { message: `${header}\n\n${list.message}` };
 }
 
 /**

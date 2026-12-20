@@ -99,6 +99,7 @@ Attachments are stored in `PI_SIGNAL_ATTACHMENTS_DIR` and auto-cleaned after
 | `PI_SIGNAL_DEBUG` | No | `false` | Set to `"true"`, `"1"`, or `"log"` to enable verbose debug logging. When on, `createDebug()` output and all `isLoggingEnabled()`-gated `console.error`/`console.warn` calls are emitted. |
 | `PI_SIGNAL_ATTACHMENTS_DIR` | No | `/tmp/pi-signal/attachments` | Directory for downloaded media attachments (images, PDFs) |
 | `PI_SIGNAL_MAX_ATTACHMENT_AGE_DAYS` | No | `7` | Days before old attachments are auto-deleted |
+| `PI_SIGNAL_SESSION_STATE_DIR` | No | `~/.pi/signal` | Directory for the cross-process session registry (`session-state.json` + lock file) |
 
 ## Commands (from Signal)
 
@@ -113,7 +114,35 @@ Attachments are stored in `PI_SIGNAL_ATTACHMENTS_DIR` and auto-cleaned after
 | `/resend` | Re-send the last reply (recover a dropped message) |
 | `/pause` | Stop processing incoming messages (commands still work) |
 | `/resume` | Resume processing |
+| `/session` | List active pi sessions and which one receives messages |
+| `/session <number>` | Route messages to that session (short id prefix, e.g. `/session abc`) |
 | `/help` | Show available commands |
+
+### Session routing (multiple pi instances)
+
+When several pi sessions are running, each received Signal message would
+otherwise be injected into all of them. Instead, the extension keeps a small
+shared registry at `~/.pi/signal/session-state.json` and delivers messages to
+**one** selected session:
+
+- Every session registers on start and heartbeats every 30 s (± 3 s jitter).
+  A session counts as active while its PID exists and its heartbeat is younger
+  than 96 s.
+- `/session` lists active sessions as `<id>: <name> (<pi session id>)`. The
+  selected session is marked `*`; the current session is shown first (the ids
+  themselves are stable, so `/session <n>` keeps meaning the same session).
+- `/session <number>` selects a session. The number is the short session id
+  (or an unambiguous prefix). Unknown or inactive sessions are refused, and the
+  current list is returned.
+- If the selected session closes, routing falls back to the session that most
+  recently sent a Signal message (else the most recently started session).
+- A session's outbound messages update its "last sent" timestamp, so whichever
+  session talks to Signal becomes the default.
+- After `/clear`, the new session becomes the selected one.
+- `/session` itself is answered by any session, so you can always switch.
+
+Writes are serialized with a lock file beside the state file and committed with
+an atomic rename, so concurrent instances cannot corrupt the registry.
 
 > **Send to another number:** just ask the LLM naturally — e.g. *"summarize this and text it to +1555…"*, or by name: *"send this to Mike"*. For a name, the agent resolves it via `signal_list_contacts` first (names only resolve if signal-cli knows them — a synced contact or Signal profile name). The target must be in `PI_SIGNAL_ALLOWLIST`, otherwise the send is blocked. The agent's confirmation reply comes back to your Note-to-Self so you can see who it was sent to.
 

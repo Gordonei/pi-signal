@@ -2,7 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+- **Duplicate `/session` replies:** every running session receives `/session` (the routing gate exempts it so switching works from anywhere), but each one was sending its own reply, so N sessions produced N messages in Signal. Reply arbitration now guarantees exactly one reply: the selected session answers a bare `/session` or a failed lookup, and `/session <number>` is acknowledged by the newly selected session.
+
 ### Added
+- **Session routing (`/session`):** incoming Signal messages are delivered to a single selected pi session instead of all running instances. New `extensions/session-registry.ts` keeps a shared registry at `~/.pi/signal/session-state.json` (override with `PI_SIGNAL_SESSION_STATE_DIR`) with PID + heartbeat liveness (30 s ± 3 s heartbeat, 96 s cutoff), file-lock serialization, and atomic writes. `/session` lists active sessions (`<id>: <name> (<pi session id>)`, `*` = selected, current first); `/session <number>` selects one by id or unique prefix and refuses inactive/unknown ids while re-listing. If the selected session closes, routing falls back to the session that most recently sent a Signal message (else the most recently started). Outbound sends update that timestamp, and `/clear` re-points selection to the new session.
+- **Tests:** `tests/extensions/session-registry.test.ts` (mocked fs/pid/clock — no OS access) and session response builders in `tests/extensions/commands.test.ts`.
 - **Unit tests** for utils, attachments, rest-client, message parsing, and signal integration (179 tests)
 - **Incoming media attachments:** images and PDFs sent with messages are downloaded to disk (default `/tmp/pi-signal/attachments`). File paths are passed to the LLM which can inspect them using pi's built-in `read` tool. Configurable via `PI_SIGNAL_ATTACHMENTS_DIR` and `PI_SIGNAL_MAX_ATTACHMENT_AGE_DAYS`.
 - **Signal typing indicator:** while the agent is working on a response, the extension shows the Signal typing indicator ("message is being written…") to the sender. A 10-second heartbeat keeps the indicator alive during long turns (signal-cli expires it after ~15 seconds). The indicator is cleared when the reply is sent or the turn ends.
