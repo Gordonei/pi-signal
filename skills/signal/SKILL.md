@@ -57,7 +57,7 @@ Add to your shell config (`~/.bashrc`, `~/.zshrc`, `~/.profile`, etc.):
 
 ```bash
 export PI_SIGNAL_ACCOUNT=+1234567890   # your Signal number (E.164)
-export PI_SIGNAL_PRIMARY=true          # marks this instance as handling Signal
+# PI_SIGNAL_PRIMARY is deprecated; all registered instances now listen.
 # Optional — numbers allowed to send/receive with the agent (default: self only)
 # export PI_SIGNAL_ALLOWLIST=+15551234567,+441234567890
 ```
@@ -85,7 +85,7 @@ bbernhard/signal-cli-rest-api container ("signal-api")
       └── Streams incoming envelopes in real time (json-rpc-native mode)
 
 pi extension (signal.ts)
-  ├── WebSocket listener (primary instance only)
+  ├── WebSocket listener (every registered instance; routing gate selects one)
   │   ├── Auto-reconnects with exponential backoff (2s–60s)
   │   └── parseEnvelope() — handles dataMessage + syncMessage
   ├── Sender filter — self always allowed; others only if in PI_SIGNAL_ALLOWLIST
@@ -136,7 +136,7 @@ pi extension (signal.ts)
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `PI_SIGNAL_ACCOUNT` | Yes | — | Your Signal phone number, E.164 format: `+1234567890` |
-| `PI_SIGNAL_PRIMARY` | No | `false` | Set to `"true"` on the ONE instance that should handle Signal messages |
+| `PI_SIGNAL_PRIMARY` | No | `false` | Deprecated; retained for legacy status output and no longer controls listener startup |
 | `PI_SIGNAL_DAEMON_URL` | No | `http://127.0.0.1:8090` | Base URL of the bbernhard/signal-cli-rest-api container (REST + WebSocket) |
 | `PI_SIGNAL_ALLOWLIST` | No | empty = self only | Comma-separated E.164 numbers allowed to send/receive with the agent. `PI_SIGNAL_ACCOUNT` is always allowed regardless. |
 | `PI_SIGNAL_STATS` | No | `short` | Default stats mode: `off`, `short`, or `full` |

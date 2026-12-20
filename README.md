@@ -64,7 +64,7 @@ Add these to your shell config (`~/.bashrc`, `~/.zshrc`, …):
 
 ```bash
 export PI_SIGNAL_ACCOUNT=+1234567890   # your Signal number (E.164)
-export PI_SIGNAL_PRIMARY=true          # marks this instance as the one handling Signal
+# PI_SIGNAL_PRIMARY is deprecated; all registered instances now listen.
 # Optional — numbers allowed to send/receive with the agent (self is always allowed):
 # export PI_SIGNAL_ALLOWLIST=+15551234567,+441234567890
 # Optional — download media attachments (images, PDFs) to disk:
@@ -92,7 +92,7 @@ Attachments are stored in `PI_SIGNAL_ATTACHMENTS_DIR` and auto-cleaned after
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `PI_SIGNAL_ACCOUNT` | Yes | — | Your Signal number in E.164: `+1234567890` |
-| `PI_SIGNAL_PRIMARY` | No | `false` | Set `"true"` on the ONE instance handling Signal messages |
+| `PI_SIGNAL_PRIMARY` | No | `false` | Deprecated; retained for legacy status output and no longer controls listener startup |
 | `PI_SIGNAL_DAEMON_URL` | No | `http://127.0.0.1:8090` | Base URL of the bbernhard/signal-cli-rest-api container (REST + WebSocket) |
 | `PI_SIGNAL_ALLOWLIST` | No | empty = self only | Comma-separated E.164 numbers allowed to send/receive with the agent. `PI_SIGNAL_ACCOUNT` is always allowed regardless. |
 | `PI_SIGNAL_STATS` | No | `short` | Stats mode: `off`, `short`, or `full` |
@@ -158,7 +158,7 @@ an atomic rename, so concurrent instances cannot corrupt the registry.
 
 ## Multiple Instances
 
-Set `PI_SIGNAL_PRIMARY=true` on one pi instance. Other instances ignore Signal messages.
+All registered pi instances listen for Signal messages. The shared session registry routes each normal message to the selected session, and `/session` commands are arbitrated so exactly one session replies. `PI_SIGNAL_PRIMARY` is retained only for legacy `/status` and `/whoami` output.
 
 ## Security
 

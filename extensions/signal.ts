@@ -40,8 +40,9 @@ const PI_SIGNAL_ACCOUNT = process.env.PI_SIGNAL_ACCOUNT || "";
 const SIGNAL_DAEMON_URL =
 	process.env.PI_SIGNAL_DAEMON_URL || "http://127.0.0.1:8090";
 
-// When running multiple pi instances, only the primary instance should
-// process Signal messages.
+// Legacy status flag retained for /status and /whoami compatibility.
+// Every registered instance listens for Signal messages; injectMessage()
+// uses the session registry to route normal messages to one selected session.
 const PI_SIGNAL_PRIMARY =
 	process.env.PI_SIGNAL_PRIMARY === "true" ||
 	process.env.PI_SIGNAL_PRIMARY === "1" ||
@@ -96,6 +97,7 @@ export default function (pi: ExtensionAPI) {
 	let wsConnected = false;
 	let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let wsReconnectDelay = WS_RETRY_DELAY_INITIAL;
+	let wsWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 
 	// Resolved Signal UUID (ACI) for our own account
 	let resolvedAccountId: string | null = null;
@@ -930,19 +932,13 @@ export default function (pi: ExtensionAPI) {
 	 * Format: { account, envelope: { source, sourceNumber, dataMessage, ... } }
 	 */
 	function startWebSocketListener(): void {
-		if (!PI_SIGNAL_PRIMARY) {
-			debug(
-				"[signal] PI_SIGNAL_PRIMARY is not set — skipping WebSocket listener.",
-			);
-			return;
-		}
-
 		if (!PI_SIGNAL_ACCOUNT) {
 			if (isLoggingEnabled()) console.warn("[signal] PI_SIGNAL_ACCOUNT is not set — cannot start WebSocket listener.");
 			return;
 		}
 
 		doWebSocketConnect();
+		startWsWatchdog();
 	}
 
 	function doWebSocketConnect() {
@@ -984,6 +980,10 @@ export default function (pi: ExtensionAPI) {
 			ws.onerror = (err: Event) => {
 				if (isLoggingEnabled()) console.error("[signal] WebSocket error:", err);
 				wsConnected = false;
+				// onclose may never fire after an error (e.g. half-open socket after
+				// a container restart), so schedule the reconnect here too.
+				// scheduleWsReconnect is idempotent via the wsReconnectTimer guard.
+				scheduleWsReconnect();
 			};
 
 			ws.onclose = (event: CloseEvent) => {
@@ -1016,6 +1016,30 @@ export default function (pi: ExtensionAPI) {
 			);
 			doWebSocketConnect();
 		}, delay);
+	}
+
+	// Watchdog: repairs two stuck states observed after the REST API container
+	// was restarted underneath a live session:
+	//  1. flag desync — socket is OPEN but wsConnected is false (a stale error
+	//     event cleared the flag after a successful open);
+	//  2. dead end — no socket, no reconnect timer, flag false.
+	function startWsWatchdog() {
+		if (wsWatchdogTimer) return;
+		wsWatchdogTimer = setInterval(() => {
+			const ws = (globalThis as any).__signalWs;
+			if (ws && ws.readyState === WebSocket.OPEN) {
+				if (!wsConnected) {
+					debug("[signal] watchdog: resyncing wsConnected=true (socket is OPEN)");
+					wsConnected = true;
+					wsReconnectDelay = WS_RETRY_DELAY_INITIAL;
+				}
+				return;
+			}
+			if (!wsConnected && !wsReconnectTimer) {
+				debug("[signal] watchdog: no live socket and no pending reconnect — reconnecting");
+				doWebSocketConnect();
+			}
+		}, 20_000);
 	}
 
 	function cleanupWebSocket() {
@@ -1200,6 +1224,10 @@ export default function (pi: ExtensionAPI) {
 		stopTypingIndicators();
 		unregisterFromRegistry();
 		cleanupWebSocket();
+		if (wsWatchdogTimer) {
+			clearInterval(wsWatchdogTimer);
+			wsWatchdogTimer = null;
+		}
 		stopAttachmentCleanup();
 	});
 

@@ -400,4 +400,20 @@ describe("Signal Extension Integration Tests", () => {
       expect(signalSource).not.toMatch(/pi\.sendUserMessage\([^)]+\s*,\s*\{\s*deliverAs:\s*"followUp"\s*\}\s*\)/);
     });
   });
+
+  describe("session routing listener", () => {
+    it("does not require PI_SIGNAL_PRIMARY to start the WebSocket listener", () => {
+      const signalSource = fs.readFileSync(
+        path.join(__dirname, "..", "..", "extensions", "signal.ts"),
+        "utf8",
+      );
+      const listenerSource = signalSource.slice(
+        signalSource.indexOf("function startWebSocketListener"),
+        signalSource.indexOf("function doWebSocketConnect"),
+      );
+
+      expect(listenerSource).not.toMatch(/PI_SIGNAL_PRIMARY/);
+      expect(listenerSource).toMatch(/doWebSocketConnect\(\)/);
+    });
+  });
 });
